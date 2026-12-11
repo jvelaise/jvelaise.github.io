@@ -101,6 +101,15 @@
       background: var(--accent); color: #fff; text-decoration: none;
     }
     a.piste-map:hover { opacity: .9; }
+    .hotel-pick { border: 1px solid var(--line); border-radius: 8px; padding: .6rem .75rem; margin-bottom: .5rem; background: #fff; }
+    .hotel-pick .label { font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+    .hotel-pick .name { font-weight: 600; }
+    .hotel-pick p { margin: .2rem 0 .5rem; font-size: .9rem; }
+    a.btn-outline {
+      display: inline-block; padding: .35rem .8rem; border-radius: 999px; font-size: .9rem;
+      border: 1px solid var(--accent); color: var(--accent); text-decoration: none;
+    }
+    a.btn-outline:hover { background: var(--accent); color: #fff; }
     .legend { display: flex; flex-wrap: wrap; gap: .3rem .8rem; font-size: .82rem; color: var(--muted); }
     .legend i { display: inline-block; width: 16px; height: 4px; border-radius: 2px; margin-right: .3rem; vertical-align: middle; }
     .legend i.lift { background: repeating-linear-gradient(90deg, #3e4c59 0 2px, transparent 2px 6px); }
@@ -161,6 +170,7 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
   <script src="data.js"></script>
   <script src="email-notes.js"></script>
+  <script src="hotels.js"></script>
   <script>
     const resorts = window.RESORTS;
     const airports = window.AIRPORTS;
@@ -268,6 +278,8 @@
         <p class="meta" style="color:var(--muted)">${esc(r.country)} · ${esc(r.alt)} · ${r.pistes} km of pistes</p>
         <p><a class="piste-map" href="https://openskimap.org/#13/${r.lat}/${r.lng}" target="_blank" rel="noopener">🗺 Open the ${esc(r.name)} piste map</a></p>
         <p>${esc(r.blurb)}</p>
+        <h3>Where to stay</h3>
+        ${hotelHtml(r)}
         <h3>Nearest airports</h3>
         <table>${r.airports.map(([code, time]) =>
           `<tr><td><strong>${code}</strong> ${esc(airports[code]?.name)}</td><td>~${time} transfer</td></tr>`).join("")}</table>
@@ -278,6 +290,23 @@
       detailEl.scrollTop = 0;
       renderList();
       loadPistes(r);
+    }
+
+    // Hotels: an optional hand-picked hotel (hotels.js) plus a Booking.com search sorted by reviews
+    const hotelPicks = window.HOTEL_PICKS || {};
+    const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : null;
+    function hotelHtml(r) {
+      const pick = hotelPicks[r.id];
+      const town = r.name.replace(/\s*\(.*?\)/g, "").split("/")[0].trim();
+      const search = `https://www.booking.com/searchresults.html?ss=${encodeURIComponent(`${town}, ${r.country}`)}&order=review_score_and_price`;
+      const pickUrl = safeUrl(pick?.url);
+      return `${pick ? `<div class="hotel-pick">
+          <div class="label">Our pick</div>
+          <div class="name">${esc(pick.name)}</div>
+          ${pick.note ? `<p>${esc(pick.note)}</p>` : ""}
+          ${pickUrl ? `<a class="piste-map" href="${esc(pickUrl)}" target="_blank" rel="noopener">🛏 Book on the hotel's website</a>` : ""}
+        </div>` : ""}
+        <p><a class="btn-outline" href="${esc(search)}" target="_blank" rel="noopener">🏨 Best-rated hotels in ${esc(town)}</a></p>`;
     }
 
     // Ski runs and lifts from OpenStreetMap, saved per resort in pistes/<id>.json
