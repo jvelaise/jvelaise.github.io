@@ -96,6 +96,11 @@
     .note dd { margin: 0; }
     .empty { color: var(--muted); font-size: .9rem; font-style: italic; }
     .empty a, #pisteInfo a { color: var(--accent); }
+    a.piste-map {
+      display: inline-block; padding: .35rem .8rem; border-radius: 999px; font-size: .9rem;
+      background: var(--accent); color: #fff; text-decoration: none;
+    }
+    a.piste-map:hover { opacity: .9; }
     .legend { display: flex; flex-wrap: wrap; gap: .3rem .8rem; font-size: .82rem; color: var(--muted); }
     .legend i { display: inline-block; width: 16px; height: 4px; border-radius: 2px; margin-right: .3rem; vertical-align: middle; }
     .legend i.lift { background: repeating-linear-gradient(90deg, #3e4c59 0 2px, transparent 2px 6px); }
@@ -261,6 +266,7 @@
         <button class="close" aria-label="Close" onclick="clearSelection()">×</button>
         <h2>${esc(r.name)}</h2>
         <p class="meta" style="color:var(--muted)">${esc(r.country)} · ${esc(r.alt)} · ${r.pistes} km of pistes</p>
+        <p><a class="piste-map" href="https://openskimap.org/#13/${r.lat}/${r.lng}" target="_blank" rel="noopener">🗺 Open the ${esc(r.name)} piste map</a></p>
         <p>${esc(r.blurb)}</p>
         <h3>Nearest airports</h3>
         <table>${r.airports.map(([code, time]) =>
