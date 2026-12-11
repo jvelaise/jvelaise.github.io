@@ -95,6 +95,11 @@
     .note dt { color: var(--muted); }
     .note dd { margin: 0; }
     .empty { color: var(--muted); font-size: .9rem; font-style: italic; }
+    .empty a, #pisteInfo a { color: var(--accent); }
+    .legend { display: flex; flex-wrap: wrap; gap: .3rem .8rem; font-size: .82rem; color: var(--muted); }
+    .legend i { display: inline-block; width: 16px; height: 4px; border-radius: 2px; margin-right: .3rem; vertical-align: middle; }
+    .legend i.lift { background: repeating-linear-gradient(90deg, #3e4c59 0 2px, transparent 2px 6px); }
+    .source { font-size: .78rem; color: var(--muted); }
 
     .airport-icon {
       background: #fff; border: 1.5px solid var(--text); border-radius: 4px;
@@ -260,14 +265,85 @@
         <h3>Nearest airports</h3>
         <table>${r.airports.map(([code, time]) =>
           `<tr><td><strong>${code}</strong> ${esc(airports[code]?.name)}</td><td>~${time} transfer</td></tr>`).join("")}</table>
+        <h3>Ski runs &amp; lifts</h3>
+        <div id="pisteInfo"><p class="empty">Loading runs and lifts from OpenStreetMap…</p></div>
         <h3>From emails (${rNotes.length})</h3>
         ${rNotes.length ? rNotes.map(n => noteHtml(n, false)).join("") : `<p class="empty">No email notes yet.</p>`}`;
       detailEl.scrollTop = 0;
       renderList();
+      loadPistes(r);
+    }
+
+    // Ski runs and lifts from OpenStreetMap, via our /api/pistes function (cached by Vercel)
+    const pisteLayer = L.layerGroup().addTo(map);
+    const pisteCache = {};
+    const PISTE_COLORS = {
+      novice: "#2e9e44", easy: "#1f6fd1", intermediate: "#d7262b",
+      advanced: "#111111", expert: "#111111", freeride: "#e8871e", extreme: "#e8871e"
+    };
+    const PISTE_LABELS = [
+      ["novice", "Green"], ["easy", "Blue"], ["intermediate", "Red"], ["advanced", "Black"], ["freeride", "Freeride"]
+    ];
+
+    async function loadPistes(r) {
+      pisteLayer.clearLayers();
+      let data = pisteCache[r.id];
+      if (!data) {
+        try {
+          const res = await fetch(`/api/pistes?lat=${r.lat}&lng=${r.lng}`);
+          data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `server answered ${res.status}`);
+          pisteCache[r.id] = data;
+        } catch (err) {
+          if (selected !== r.id) return;
+          const info = document.getElementById("pisteInfo");
+          if (info) info.innerHTML = `<p class="empty">Couldn't load runs: ${esc(err.message)}
+            <a href="#" id="pisteRetry">Try again</a></p>`;
+          document.getElementById("pisteRetry")?.addEventListener("click", e => { e.preventDefault(); loadPistes(r); });
+          return;
+        }
+      }
+      if (selected !== r.id) return; // user picked another resort while this was loading
+      drawPistes(r, data);
+    }
+
+    function drawPistes(r, data) {
+      for (const run of data.runs) {
+        const color = PISTE_COLORS[run.d] || "#7b8794";
+        const style = run.area
+          ? { color, weight: 1, fillColor: color, fillOpacity: .15 }
+          : { color, weight: 3, opacity: .9, dashArray: run.d === "freeride" || run.d === "extreme" ? "6 5" : null };
+        const shape = run.area ? L.polygon(run.c, style) : L.polyline(run.c, style);
+        shape.bindTooltip(run.n || "Unnamed run", { sticky: true }).addTo(pisteLayer);
+      }
+      for (const lift of data.lifts) {
+        L.polyline(lift.c, { color: "#3e4c59", weight: 2, dashArray: "1 5", lineCap: "round" })
+          .bindTooltip(`${lift.n || "Lift"}${lift.t ? ` (${lift.t.replace(/_/g, " ")})` : ""}`, { sticky: true })
+          .addTo(pisteLayer);
+      }
+      const info = document.getElementById("pisteInfo");
+      if (!info) return;
+      const { run_km, lifts } = data.counts;
+      if (!data.runs.length && !lifts) {
+        info.innerHTML = `<p class="empty">No runs or lifts mapped in OpenStreetMap near here yet.</p>`;
+        return;
+      }
+      info.innerHTML = `<p>About <strong>${run_km} km</strong> of runs and <strong>${lifts}</strong> lifts mapped
+          within ${data.radius_m / 1000} km. <a href="#" id="pisteZoom">Zoom to the runs</a></p>
+        <p class="legend">${PISTE_LABELS.map(([k, label]) =>
+          `<span><i style="background:${PISTE_COLORS[k]}"></i>${label}</span>`).join("")}
+          <span><i class="lift"></i>Lift</span></p>
+        <p class="source">Runs and lifts: © OpenStreetMap contributors, via Overpass API</p>`;
+      document.getElementById("pisteZoom").onclick = e => {
+        e.preventDefault();
+        const b = L.featureGroup(pisteLayer.getLayers()).getBounds();
+        if (b.isValid()) map.flyToBounds(b, { padding: [30, 30], duration: 0.8 });
+      };
     }
 
     function clearSelection() {
       selected = null;
+      pisteLayer.clearLayers();
       routeLayer.clearLayers();
       detailEl.hidden = true;
       renderList();
