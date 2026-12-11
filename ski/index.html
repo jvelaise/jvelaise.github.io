@@ -280,7 +280,8 @@
       loadPistes(r);
     }
 
-    // Ski runs and lifts from OpenStreetMap, via our /api/pistes function (cached by Vercel)
+    // Ski runs and lifts from OpenStreetMap, saved per resort in pistes/<id>.json
+    // by scripts/fetch-pistes.js (re-run it to refresh the data)
     const pisteLayer = L.layerGroup().addTo(map);
     const pisteCache = {};
     const PISTE_COLORS = {
@@ -296,9 +297,15 @@
       let data = pisteCache[r.id];
       if (!data) {
         try {
-          const res = await fetch(`/api/pistes?lat=${r.lat}&lng=${r.lng}`);
-          data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || `server answered ${res.status}`);
+          const res = await fetch(`pistes/${encodeURIComponent(r.id)}.json`);
+          if (res.status === 404) {
+            if (selected !== r.id) return;
+            const info = document.getElementById("pisteInfo");
+            if (info) info.innerHTML = `<p class="empty">Runs and lifts for this resort haven't been added yet.</p>`;
+            return;
+          }
+          if (!res.ok) throw new Error(`server answered ${res.status}`);
+          data = await res.json();
           pisteCache[r.id] = data;
         } catch (err) {
           if (selected !== r.id) return;
@@ -339,7 +346,8 @@
         <p class="legend">${PISTE_LABELS.map(([k, label]) =>
           `<span><i style="background:${PISTE_COLORS[k]}"></i>${label}</span>`).join("")}
           <span><i class="lift"></i>Lift</span></p>
-        <p class="source">Runs and lifts: © OpenStreetMap contributors, via Overpass API</p>`;
+        <p class="source">Runs and lifts: © OpenStreetMap contributors${data.osm_date
+          ? `, data as of ${esc(new Date(data.osm_date).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }))}` : ""}</p>`;
       document.getElementById("pisteZoom").onclick = e => {
         e.preventDefault();
         const b = L.featureGroup(pisteLayer.getLayers()).getBounds();
