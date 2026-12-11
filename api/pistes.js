@@ -46,9 +46,13 @@ async function overpass(query) {
       if (res.ok) {
         // Overpass can answer 200 with an error in `remark` and no elements (e.g. a timeout
         // partway through); treat that as busy, so an empty answer is never cached for a week.
-        const body = await res.json().catch(() => null);
+        const text = await res.text();
+        let body = null;
+        try { body = JSON.parse(text); } catch {}
         if (body && body.osm3s && !body.remark) return body;
-        lastError = `${new URL(url).host}: ${body?.remark || "unreadable answer"}`;
+        // Keep a short, plain-text snippet of what came back, to show in the error
+        const snippet = (body?.remark || text).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
+        lastError = `${new URL(url).host}: ${snippet || "empty answer"}`;
         await sleep(wait);
         wait *= 2;
         continue;
