@@ -1,133 +1,114 @@
-// Downloads ski runs and lifts around each resort in ski/data.js from OpenStreetMap
-// (Overpass API) and saves them as ski/pistes/<resort id>.json, which the map loads.
+// Builds ski/pistes/<resort id>.json — the downhill runs and lifts within 7 km of each
+// resort in ski/data.js — from OpenSkiMap's free worldwide data downloads
+// (https://openskidata.org, rebuilt daily from OpenStreetMap). The map page loads these files.
 //
-// Run from the repository root (Node 18+):
-//   node scripts/fetch-pistes.js            # only resorts that have no file yet
-//   node scripts/fetch-pistes.js --force    # re-download every resort
-//   node scripts/fetch-pistes.js verbier    # just these resort ids
+// Run from the repository root (Node 18+), e.g. once a season:
+//   node scripts/fetch-pistes.js
 //
-// Data © OpenStreetMap contributors (ODbL). The public Overpass servers are often busy,
-// so this waits and retries; a full run can take several minutes.
+// The worldwide files are large, so they are streamed and filtered line by line; nothing big
+// is kept on disk. Data © OpenStreetMap contributors (ODbL), via OpenSkiMap / OpenSkiData.
 
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const readline = require("readline");
+const { Readable } = require("stream");
 
 const ROOT = path.join(__dirname, "..");
 const OUT_DIR = path.join(ROOT, "ski", "pistes");
-const SERVERS = [
-  "https://overpass-api.de/api/interpreter",
-  "https://overpass.kumi.systems/api/interpreter"
-];
-const RADIUS_M = 7000;
-const USER_AGENT = "JLV-trips-ski-map/1.0 (+https://jvelaisegithubio.vercel.app/ski/)";
+const BASE = "https://tiles.openskimap.org";
+const RADIUS_KM = 7;
+const SKIP_STATUS = new Set(["abandoned", "disused", "proposed", "planned", "construction"]);
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const round = n => Math.round(n * 1e5) / 1e5; // ~1 m precision
+const RAD = Math.PI / 180;
+
+function distKm([la1, lo1], [la2, lo2]) {
+  const a = Math.sin((la2 - la1) * RAD / 2) ** 2 +
+    Math.cos(la1 * RAD) * Math.cos(la2 * RAD) * Math.sin((lo2 - lo1) * RAD / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(a));
+}
+const lengthKm = c => c.reduce((d, p, i) => i ? d + distKm(c[i - 1], p) : 0, 0);
 
 function loadResorts() {
   const ctx = { window: {} };
   vm.runInNewContext(fs.readFileSync(path.join(ROOT, "ski", "data.js"), "utf8"), ctx);
-  return ctx.window.RESORTS;
+  return ctx.window.RESORTS.map(r => {
+    const dLat = RADIUS_KM / 111, dLng = RADIUS_KM / (111 * Math.cos(r.lat * RAD));
+    return { ...r, box: [r.lat - dLat, r.lat + dLat, r.lng - dLng, r.lng + dLng], runs: [], lifts: [] };
+  });
 }
 
-function km(coords) {
-  let d = 0;
-  const r = Math.PI / 180;
-  for (let i = 1; i < coords.length; i++) {
-    const [la1, lo1] = coords[i - 1], [la2, lo2] = coords[i];
-    const a = Math.sin((la2 - la1) * r / 2) ** 2 +
-      Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin((lo2 - lo1) * r / 2) ** 2;
-    d += 12742 * Math.asin(Math.sqrt(a));
+// GeoJSON geometry -> list of { coords: [[lat, lng], ...], area: bool }
+function parts(g) {
+  const line = c => c.map(([lng, lat]) => [round(lat), round(lng)]);
+  switch (g?.type) {
+    case "LineString": return [{ coords: line(g.coordinates), area: false }];
+    case "MultiLineString": return g.coordinates.map(c => ({ coords: line(c), area: false }));
+    case "Polygon": return [{ coords: line(g.coordinates[0]), area: true }];
+    case "MultiPolygon": return g.coordinates.map(p => ({ coords: line(p[0]), area: true }));
+    default: return [];
   }
-  return d;
 }
 
-async function overpass(query) {
-  let wait = 5000, lastError = "no server answered";
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const url = SERVERS[attempt % SERVERS.length];
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT },
-        body: "data=" + encodeURIComponent(query),
-        signal: AbortSignal.timeout(60000)
-      });
-      const text = await res.text();
-      let body = null;
-      try { body = JSON.parse(text); } catch {}
-      // Overpass can answer 200 with an error in `remark` and no data; never save that
-      if (res.ok && body && body.osm3s && !body.remark) return body;
-      lastError = `${new URL(url).host} ${res.status}: ${(body?.remark || text).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)}`;
-    } catch (err) {
-      lastError = `${new URL(url).host}: ${err.name === "TimeoutError" ? "timed out" : err.message}`;
-    }
-    console.log(`    busy (${lastError}); retrying in ${wait / 1000}s`);
-    await sleep(wait);
-    wait = Math.min(wait * 2, 120000);
-  }
-  throw new Error(lastError);
+// Resorts that have any point of this shape within RADIUS_KM
+function nearbyResorts(resorts, coords) {
+  return resorts.filter(r => coords.some(([la, lo]) =>
+    la >= r.box[0] && la <= r.box[1] && lo >= r.box[2] && lo <= r.box[3] && distKm([la, lo], [r.lat, r.lng]) <= RADIUS_KM));
 }
 
-async function fetchResort(r) {
-  const around = `around:${RADIUS_M},${r.lat},${r.lng}`;
-  const data = await overpass(`[out:json][timeout:60];
-(
-  way["piste:type"="downhill"](${around});
-  way["aerialway"]["aerialway"!~"^(pylon|station|goods|zip_line)$"](${around});
-);
-out tags geom qt;`);
-
-  const runs = [], lifts = [];
-  let runKm = 0;
-  for (const el of data.elements || []) {
-    if (el.type !== "way" || !el.geometry || el.geometry.length < 2) continue;
-    const t = el.tags || {};
-    const c = el.geometry.map(p => [round(p.lat), round(p.lon)]);
-    const n = t.name || t["piste:name"] || "";
-    if (t["piste:type"] === "downhill") {
-      const area = t.area === "yes"; // areas are drawn but not counted towards run length
-      if (!area) runKm += km(c);
-      runs.push(area ? { d: t["piste:difficulty"] || "unknown", n, area: true, c } : { d: t["piste:difficulty"] || "unknown", n, c });
-    } else {
-      lifts.push({ t: t.aerialway, n, c });
-    }
+async function stream(file, onFeature) {
+  const res = await fetch(`${BASE}/geojson/${file}`, { headers: { "User-Agent": "JLV-trips-ski-map/1.0" } });
+  if (!res.ok) throw new Error(`${file}: ${res.status}`);
+  const lines = readline.createInterface({ input: Readable.fromWeb(res.body), crlfDelay: Infinity });
+  let n = 0;
+  for await (let line of lines) {
+    line = line.trim().replace(/,$/, "");
+    if (!line.startsWith('{"type":"Feature"')) continue; // skip the collection header/footer
+    onFeature(JSON.parse(line));
+    if (++n % 50000 === 0) console.log(`  ${file}: ${n} features read`);
   }
-  return {
-    resort: r.id, lat: r.lat, lng: r.lng, radius_m: RADIUS_M,
-    osm_date: data.osm3s.timestamp_osm_base || null,
-    counts: { runs: runs.filter(x => !x.area).length, lifts: lifts.length, run_km: Math.round(runKm) },
-    runs, lifts
-  };
+  console.log(`  ${file}: ${n} features read`);
 }
 
 (async () => {
-  const args = process.argv.slice(2);
-  const force = args.includes("--force");
-  const only = args.filter(a => !a.startsWith("--"));
-  const resorts = loadResorts().filter(r => !only.length || only.includes(r.id));
-  fs.mkdirSync(OUT_DIR, { recursive: true });
+  const resorts = loadResorts();
+  const meta = await (await fetch(`${BASE}/metadata.json`)).json();
+  const osmDate = meta?.source?.openStreetMap?.dataTimestamp || null;
+  console.log(`OpenSkiData built from OpenStreetMap data of ${osmDate}`);
 
-  const failed = [];
-  for (const r of resorts) {
-    const file = path.join(OUT_DIR, `${r.id}.json`);
-    if (!force && !only.length && fs.existsSync(file)) { console.log(`skip ${r.id} (already saved)`); continue; }
-    console.log(`fetch ${r.id}…`);
-    try {
-      const out = await fetchResort(r);
-      fs.writeFileSync(file, JSON.stringify(out));
-      console.log(`  saved ${r.id}: ${out.counts.run_km} km of runs, ${out.counts.lifts} lifts, ${Math.round(fs.statSync(file).size / 1024)} KB`);
-    } catch (err) {
-      failed.push(r.id);
-      console.log(`  FAILED ${r.id}: ${err.message}`);
+  await stream("runs.geojson", f => {
+    const p = f.properties || {};
+    if (!(p.uses || []).includes("downhill") || SKIP_STATUS.has(p.status)) return;
+    for (const { coords, area } of parts(f.geometry)) {
+      if (coords.length < 2) continue;
+      for (const r of nearbyResorts(resorts, coords)) {
+        r.runs.push(area
+          ? { d: p.difficulty || "unknown", n: p.name || "", area: true, c: coords }
+          : { d: p.difficulty || "unknown", n: p.name || "", c: coords });
+      }
     }
-    await sleep(3000); // be gentle with the shared public server
+  });
+
+  await stream("lifts.geojson", f => {
+    const p = f.properties || {};
+    if (SKIP_STATUS.has(p.status)) return;
+    for (const { coords } of parts(f.geometry)) {
+      if (coords.length < 2) continue;
+      for (const r of nearbyResorts(resorts, coords)) r.lifts.push({ t: p.liftType || "", n: p.name || "", c: coords });
+    }
+  });
+
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  for (const r of resorts) {
+    const lines = r.runs.filter(x => !x.area);
+    const out = {
+      resort: r.id, lat: r.lat, lng: r.lng, radius_m: RADIUS_KM * 1000, osm_date: osmDate,
+      counts: { runs: lines.length, lifts: r.lifts.length, run_km: Math.round(lines.reduce((d, x) => d + lengthKm(x.c), 0)) },
+      runs: r.runs, lifts: r.lifts
+    };
+    const file = path.join(OUT_DIR, `${r.id}.json`);
+    fs.writeFileSync(file, JSON.stringify(out));
+    console.log(`${r.id}: ${out.counts.run_km} km of runs, ${out.counts.lifts} lifts, ${Math.round(fs.statSync(file).size / 1024)} KB`);
   }
-  if (failed.length) {
-    console.log(`\nFailed: ${failed.join(", ")}. Run the script again to retry just the missing ones.`);
-    process.exitCode = 1;
-  } else {
-    console.log("\nDone.");
-  }
-})();
+})().catch(err => { console.error(err); process.exitCode = 1; });
